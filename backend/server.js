@@ -10,10 +10,11 @@ const mysql      = require('mysql2/promise');
 const multer     = require('multer');
 const path       = require('path');
 const fs         = require('fs');
+const crypto     = require('crypto');
 const nodemailer = require('nodemailer');
 
 const app  = express();
-app.set('trust proxy', true);
+app.set('trust proxy', 1);
 
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -26,7 +27,10 @@ app.use(limiter);
 app.use(helmet());
 
 const PORT = process.env.PORT || 3000;
-const JWT_SECRET = process.env.JWT_SECRET || 'scrs_secret_key_2026';
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+  throw new Error('JWT_SECRET is missing from environment variables');
+}
 const BASE_URL   = process.env.BASE_URL   || 'https://scrs-api.onrender.com';
 
 // ========================
@@ -45,12 +49,13 @@ app.use('/uploads', express.static(UPLOAD_DIR));
 // DATABASE
 // ========================
 const pool = mysql.createPool({
-  host:              process.env.DB_HOST     || 'localhost',
-  user:              process.env.DB_USER     || 'samuel',
-  password:          process.env.DB_PASSWORD || 'Samuel@2025!',
-  database:          process.env.DB_NAME     || 'smart_city',
+  host: process.env.DB_HOST,
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
+  database: process.env.DB_NAME,
+  port: Number(process.env.DB_PORT || 3306),
   waitForConnections: true,
-  connectionLimit:   10,
+  connectionLimit: 10,
   multipleStatements: false,
 });
 
@@ -103,6 +108,34 @@ async function sendOtpEmail(toEmail, toName, otp) {
     return true;
   } catch (err) {
     console.error('[Email] OTP send failed:', err.message);
+    return false;
+  }
+}
+
+async function sendPasswordResetEmail(toEmail, toName, otp) {
+  try {
+    await mailer.sendMail({
+      from: `"Smart Citizen System" <${process.env.EMAIL_USER}>`,
+      to: toEmail,
+      subject: 'Password Reset Verification Code',
+      html: `
+        <div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:30px;background:#f8fafc;border-radius:12px;">
+          <h2 style="color:#4F46E5;">Smart Citizen</h2>
+          <h3>Hello ${toName || 'there'},</h3>
+          <p>We received a request to reset your password.</p>
+          <p>Your password reset verification code is:</p>
+          <div style="font-size:32px;font-weight:bold;letter-spacing:8px;text-align:center;padding:20px;color:#4F46E5;">
+            ${otp}
+          </div>
+          <p>This code expires in 10 minutes.</p>
+          <p>If you did not request this, you can safely ignore this email.</p>
+        </div>
+      `
+    });
+
+    return true;
+  } catch (err) {
+    console.error('[Password Reset Email]', err.message);
     return false;
   }
 }
@@ -197,108 +230,589 @@ app.get('/health', (req, res) => res.json({ status: 'OK', timestamp: new Date() 
 // AUTH ROUTES
 // ========================
 
-// Register
+const OTP_EXPIRY_MINUTES = 10;
+const OTP_RESEND_SECONDS = 60;
+const OTP_MAX_ATTEMPTS = 5;
+
+function generateOtp() {
+  return crypto.randomInt(100000, 1000000).toString();
+}
+
+// Register using email
 app.post('/api/auth/register', async (req, res) => {
   try {
-    const { email, phone, password, full_name, national_id } = req.body;
-    if (!email || !phone || !password || !full_name)
-      return res.status(400).json({ success: false, message: 'All fields are required' });
+    const { method, email, phone, password, full_name, national_id } = req.body;
 
-    const emailClean = email.trim().toLowerCase();
-    const phoneClean = phone.trim();
-    const nameClean  = full_name.trim();
+    const registrationMethod = method || (email ? 'email' : 'phone');
+    const nameClean = String(full_name || '').trim();
 
-    const existing = await q('SELECT id FROM users WHERE email = ?', [emailClean]);
-    if (existing.length)
-      return res.status(400).json({ success: false, message: 'Email already registered' });
+    if (!nameClean || !password || password.length < 6) {
+      return res.status(400).json({
+        success: false,
+        message: 'Name and password (minimum 6 characters) are required'
+      });
+    }
 
-    const hash = await bcrypt.hash(password, 10);
-    const otp  = Math.floor(100000 + Math.random() * 900000).toString();
+    if (!['email', 'phone'].includes(registrationMethod)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Choose email or phone registration'
+      });
+    }
 
-    const result = await q(
-      `INSERT INTO users (email, phone, password_hash, full_name, national_id, otp_code, otp_expires_at, points, level, badge)
-       VALUES (?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 10 MINUTE), 0, 1, 'Newcomer')`,
-      [emailClean, phoneClean, hash, nameClean, national_id ? national_id.trim() : 'N/A', otp]
-    );
+    // Email registration
+    if (registrationMethod === 'email') {
+      const emailClean = String(email || '').trim().toLowerCase();
 
-    await sendOtpEmail(email.trim().toLowerCase(), full_name.trim(), otp);
+      if (!emailClean || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailClean)) {
+        return res.status(400).json({
+          success: false,
+          message: 'A valid email address is required'
+        });
+      }
 
-    res.status(201).json({ success: true, message: 'Account created! Check your email for the verification code.', userId: result.insertId });
+      const [existing] = await q(
+        'SELECT id FROM users WHERE email = ?',
+        [emailClean]
+      );
+
+      if (existing) {
+        return res.status(409).json({
+          success: false,
+          message: 'Email already registered'
+        });
+      }
+
+      const hash = await bcrypt.hash(password, 12);
+      const otp = generateOtp();
+
+      const result = await q(
+        `INSERT INTO users
+        (email, phone, password_hash, full_name, national_id,
+         otp_code, otp_expires_at, otp_attempts, otp_last_sent_at,
+         points, level, badge)
+         VALUES (?, NULL, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 10 MINUTE),
+         0, NOW(), 0, 1, 'Newcomer')`,
+        [
+          emailClean,
+          hash,
+          nameClean,
+          national_id ? String(national_id).trim() : 'N/A',
+          otp
+        ]
+      );
+
+      const sent = await sendOtpEmail(emailClean, nameClean, otp);
+
+      if (!sent) {
+        await q('DELETE FROM users WHERE id = ?', [result.insertId]);
+
+        return res.status(503).json({
+          success: false,
+          message: 'Unable to send verification email. Please try again.'
+        });
+      }
+
+      return res.status(201).json({
+        success: true,
+        method: 'email',
+        message: 'Verification code sent to your email.',
+        userId: result.insertId
+      });
+    }
+
+    // Phone registration: do not create an unverified account
+    // until a real SMS provider has been configured.
+    if (registrationMethod === 'phone') {
+      const phoneClean = String(phone || '').replace(/\s+/g, '');
+
+      if (!/^\+[1-9]\d{7,14}$/.test(phoneClean)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Enter a valid phone number with country code, e.g. +919876543210'
+        });
+      }
+
+      return res.status(501).json({
+        success: false,
+        message: 'Phone registration is not enabled yet. SMS provider integration is required.'
+      });
+    }
+
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    console.error('[Register]', err.message);
+    res.status(500).json({
+      success: false,
+      message: 'Registration failed'
+    });
   }
 });
 
-// Verify OTP
+// Verify email OTP
 app.post('/api/auth/verify-otp', async (req, res) => {
   try {
-    const { email, otp } = req.body;
-    if (!email || !otp) return res.status(400).json({ success: false, message: 'Email and OTP are required' });
-    const emailClean = email.trim().toLowerCase();
-    const [u] = await q('SELECT id, otp_code, otp_expires_at FROM users WHERE email = ?', [emailClean]);
-    if (!u) return res.status(404).json({ success: false, message: 'Email not found' });
-    if (u.otp_code !== otp) return res.status(400).json({ success: false, message: 'Incorrect verification code' });
-    if (new Date() > new Date(u.otp_expires_at)) return res.status(400).json({ success: false, message: 'Code expired — please request a new one' });
+    const emailClean = String(req.body.email || '').trim().toLowerCase();
+    const otp = String(req.body.otp || '').trim();
 
-    await q('UPDATE users SET is_verified = 1, otp_code = NULL, otp_expires_at = NULL WHERE id = ?', [u.id]);
-    await awardPoints(u.id, 5, 'Account verified');
+    if (!emailClean || !/^\d{6}$/.test(otp)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Valid email and six-digit OTP are required'
+      });
+    }
 
-    res.json({ success: true, message: 'Account verified! You can now sign in.' });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
-});
-
-// Resend OTP
-app.post('/api/auth/resend-otp', async (req, res) => {
-  try {
-    const { email } = req.body;
-    if (!email) return res.status(400).json({ success: false, message: 'Email is required' });
-    const emailClean = email.trim().toLowerCase();
-    const [u] = await q('SELECT id, full_name, is_verified FROM users WHERE email = ?', [emailClean]);
-    if (!u) return res.status(404).json({ success: false, message: 'Email not found' });
-    if (u.is_verified) return res.status(400).json({ success: false, message: 'Account is already verified' });
-
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    await q('UPDATE users SET otp_code = ?, otp_expires_at = DATE_ADD(NOW(), INTERVAL 10 MINUTE) WHERE id = ?', [otp, u.id]);
-    await sendOtpEmail(email, u.full_name, otp);
-
-    res.json({ success: true, message: 'New code sent to your email.' });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
-});
-
-// Login
-app.post('/api/auth/login', async (req, res) => {
-  try {
-    const { email, password } = req.body;
-    if (!email || !password) return res.status(400).json({ success: false, message: 'Email and password are required' });
-    const emailClean = email.trim().toLowerCase();
     const [u] = await q(
-      'SELECT id, email, password_hash, full_name, role, is_active, is_verified, points, level, badge FROM users WHERE email = ?',
+      `SELECT id, otp_code, otp_expires_at, otp_attempts, is_verified
+       FROM users WHERE email = ?`,
       [emailClean]
     );
-    if (!u) return res.status(401).json({ success: false, message: 'Invalid email or password' });
-    if (!u.is_active) return res.status(401).json({ success: false, message: 'Account deactivated — contact support' });
+
+    if (!u) {
+      return res.status(404).json({
+        success: false,
+        message: 'Account not found'
+      });
+    }
+
+    if (u.is_verified) {
+      return res.json({
+        success: true,
+        message: 'Account is already verified'
+      });
+    }
+
+    if (!u.otp_code || !u.otp_expires_at ||
+        new Date() > new Date(u.otp_expires_at)) {
+      return res.status(400).json({
+        success: false,
+        message: 'OTP expired. Request a new code.'
+      });
+    }
+
+    if ((u.otp_attempts || 0) >= OTP_MAX_ATTEMPTS) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many incorrect attempts. Request a new code.'
+      });
+    }
+
+    if (u.otp_code !== otp) {
+      await q(
+        'UPDATE users SET otp_attempts = otp_attempts + 1 WHERE id = ?',
+        [u.id]
+      );
+
+      return res.status(400).json({
+        success: false,
+        message: 'Incorrect verification code'
+      });
+    }
+
+    await q(
+      `UPDATE users
+       SET is_verified = 1,
+           otp_code = NULL,
+           otp_expires_at = NULL,
+           otp_attempts = 0
+       WHERE id = ?`,
+      [u.id]
+    );
+
+    await awardPoints(u.id, 5, 'Account verified');
+
+    return res.json({
+      success: true,
+      message: 'Account verified! You can now sign in.'
+    });
+
+  } catch (err) {
+    console.error('[Verify OTP]', err.message);
+    res.status(500).json({
+      success: false,
+      message: 'Verification failed'
+    });
+  }
+});
+
+// Resend email OTP
+app.post('/api/auth/resend-otp', async (req, res) => {
+  try {
+    const emailClean = String(req.body.email || '').trim().toLowerCase();
+
+    if (!emailClean) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email is required'
+      });
+    }
+
+    const [u] = await q(
+      `SELECT id, full_name, is_verified, otp_last_sent_at
+       FROM users WHERE email = ?`,
+      [emailClean]
+    );
+
+    if (!u) {
+      return res.status(404).json({
+        success: false,
+        message: 'Account not found'
+      });
+    }
+
+    if (u.is_verified) {
+      return res.status(400).json({
+        success: false,
+        message: 'Account is already verified'
+      });
+    }
+
+    if (u.otp_last_sent_at) {
+      const elapsed = (Date.now() - new Date(u.otp_last_sent_at).getTime()) / 1000;
+
+      if (elapsed < OTP_RESEND_SECONDS) {
+        return res.status(429).json({
+          success: false,
+          message: `Please wait ${Math.ceil(OTP_RESEND_SECONDS - elapsed)} seconds before requesting another code.`
+        });
+      }
+    }
+
+    const otp = generateOtp();
+
+    await q(
+      `UPDATE users
+       SET otp_code = ?,
+           otp_expires_at = DATE_ADD(NOW(), INTERVAL 10 MINUTE),
+           otp_attempts = 0,
+           otp_last_sent_at = NOW()
+       WHERE id = ?`,
+      [otp, u.id]
+    );
+
+    const sent = await sendOtpEmail(emailClean, u.full_name, otp);
+
+    if (!sent) {
+      return res.status(503).json({
+        success: false,
+        message: 'Unable to send email. Please try again later.'
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: 'A new verification code has been sent.'
+    });
+
+  } catch (err) {
+    console.error('[Resend OTP]', err.message);
+    res.status(500).json({
+      success: false,
+      message: 'Unable to resend verification code'
+    });
+  }
+});
+
+/* ============================================================
+   PASSWORD RESET
+   ============================================================ */
+
+// 1. Request password-reset OTP
+app.post('/api/auth/forgot-password', async (req, res) => {
+  const genericResponse = {
+    success: true,
+    message: 'If an account exists for that email, a reset code will be sent.'
+  };
+
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Enter a valid email address.'
+      });
+    }
+
+    const [user] = await q(
+      `SELECT id, email, full_name, is_verified, is_active,
+              reset_last_sent_at
+       FROM users WHERE email = ?`,
+      [email]
+    );
+
+    // Keep the response identical for unknown accounts.
+    if (!user || !user.is_verified || !user.is_active) {
+      return res.json(genericResponse);
+    }
+
+    if (user.reset_last_sent_at) {
+      const elapsed =
+        (Date.now() - new Date(user.reset_last_sent_at).getTime()) / 1000;
+
+      if (elapsed < OTP_RESEND_SECONDS) {
+        return res.json(genericResponse);
+      }
+    }
+
+    const otp = generateOtp();
+    const otpHash = crypto.createHash('sha256').update(otp).digest('hex');
+
+    await q(
+      `UPDATE users
+       SET reset_token = ?,
+           reset_expires_at = DATE_ADD(NOW(), INTERVAL 10 MINUTE),
+           reset_attempts = 0,
+           reset_last_sent_at = NOW()
+       WHERE id = ?`,
+      [otpHash, user.id]
+    );
+
+    const sent = await sendPasswordResetEmail(
+      email,
+      user.full_name,
+      otp
+    );
+
+    if (!sent) {
+      await q(
+        `UPDATE users
+         SET reset_token = NULL, reset_expires_at = NULL
+         WHERE id = ?`,
+        [user.id]
+      );
+    }
+
+    return res.json(genericResponse);
+
+  } catch (err) {
+    console.error('[Forgot Password]', err.message);
+    return res.json(genericResponse);
+  }
+});
+
+
+// 2. Verify password-reset OTP
+app.post('/api/auth/verify-reset-otp', async (req, res) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const otp = String(req.body.otp || '').trim();
+
+    if (!email || !/^\d{6}$/.test(otp)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid email or verification code.'
+      });
+    }
+
+    const [user] = await q(
+      `SELECT id, reset_token, reset_expires_at, reset_attempts
+       FROM users WHERE email = ?`,
+      [email]
+    );
+
+    if (!user || !user.reset_token || !user.reset_expires_at ||
+        new Date(user.reset_expires_at).getTime() <= Date.now()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid or expired verification code.'
+      });
+    }
+
+    if (user.reset_attempts >= OTP_MAX_ATTEMPTS) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many attempts. Request a new reset code.'
+      });
+    }
+
+    const suppliedHash = crypto.createHash('sha256').update(otp).digest('hex');
+
+    if (suppliedHash !== user.reset_token) {
+      await q(
+        'UPDATE users SET reset_attempts = reset_attempts + 1 WHERE id = ?',
+        [user.id]
+      );
+
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid or expired verification code.'
+      });
+    }
+
+    // Replace the OTP hash with a fresh, single-use reset token hash.
+    const resetToken = crypto.randomBytes(32).toString('hex');
+    const resetTokenHash = crypto.createHash('sha256')
+      .update(resetToken)
+      .digest('hex');
+
+    await q(
+      `UPDATE users
+       SET reset_token = ?,
+           reset_expires_at = DATE_ADD(NOW(), INTERVAL 10 MINUTE),
+           reset_attempts = 0
+       WHERE id = ?`,
+      [resetTokenHash, user.id]
+    );
+
+    return res.json({
+      success: true,
+      message: 'Verification successful.',
+      resetToken
+    });
+
+  } catch (err) {
+    console.error('[Verify Reset OTP]', err.message);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to verify reset code.'
+    });
+  }
+});
+
+
+// 3. Set a new password
+app.post('/api/auth/reset-password', async (req, res) => {
+  try {
+    const resetToken = String(req.body.resetToken || '');
+    const newPassword = String(req.body.newPassword || '');
+
+    if (!resetToken || newPassword.length < 8) {
+      return res.status(400).json({
+        success: false,
+        message: 'A valid reset token and password of at least 8 characters are required.'
+      });
+    }
+
+    const tokenHash = crypto.createHash('sha256')
+      .update(resetToken)
+      .digest('hex');
+
+    const [user] = await q(
+      `SELECT id FROM users
+       WHERE reset_token = ?
+       AND reset_expires_at > NOW()`,
+      [tokenHash]
+    );
+
+    if (!user) {
+      return res.status(400).json({
+        success: false,
+        message: 'Reset session is invalid or expired. Start again.'
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+
+    await q(
+      `UPDATE users
+       SET password_hash = ?,
+           reset_token = NULL,
+           reset_expires_at = NULL,
+           reset_attempts = 0,
+           reset_last_sent_at = NULL
+       WHERE id = ?`,
+      [passwordHash, user.id]
+    );
+
+    return res.json({
+      success: true,
+      message: 'Password changed successfully. Please sign in.'
+    });
+
+  } catch (err) {
+    console.error('[Reset Password]', err.message);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to reset password.'
+    });
+  }
+});
+
+// Login using email OR phone
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { email, phone, password } = req.body;
+    const identifier = String(email || phone || '').trim();
+
+    if (!identifier || !password) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email or phone number and password are required'
+      });
+    }
+
+    const isEmail = identifier.includes('@');
+    const column = isEmail ? 'email' : 'phone';
+    const cleanIdentifier = isEmail
+      ? identifier.toLowerCase()
+      : identifier.replace(/\s+/g, '');
+
+    const [u] = await q(
+      `SELECT id, email, phone, password_hash, full_name, role,
+              is_active, is_verified, sms_is_verified,
+              points, level, badge
+       FROM users WHERE ${column} = ?`,
+      [cleanIdentifier]
+    );
+
+    if (!u || !u.is_active) {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid credentials or inactive account'
+      });
+    }
 
     const validPw = await bcrypt.compare(password, u.password_hash);
-    if (!validPw) return res.status(401).json({ success: false, message: 'Invalid email or password' });
 
-    const isDemoAccount = ['admin@scrs.gov', 'citizen@test.com'].includes(u.email);
-    if (!isDemoAccount && !u.is_verified)
-      return res.status(401).json({ success: false, message: 'Please verify your email first. Check your inbox for the code.' });
+    if (!validPw) {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid email/phone or password'
+      });
+    }
 
-    const token = jwt.sign({ userId: u.id, email: u.email, role: u.role }, JWT_SECRET, { expiresIn: '30d' });
+    const verified = isEmail ? u.is_verified : u.sms_is_verified;
+
+    if (!verified) {
+      return res.status(401).json({
+        success: false,
+        message: `Please verify your ${isEmail ? 'email' : 'phone number'} first.`
+      });
+    }
+
+    const token = jwt.sign(
+      {
+        userId: u.id,
+        email: u.email,
+        role: u.role
+      },
+      JWT_SECRET,
+      { expiresIn: '30d' }
+    );
+
     await q('UPDATE users SET last_login = NOW() WHERE id = ?', [u.id]);
 
-    res.json({
+    return res.json({
       success: true,
       token,
-      user: { id: u.id, email: u.email, full_name: u.full_name, role: u.role, points: u.points || 0, level: u.level || 1, badge: u.badge || 'Newcomer' },
+      user: {
+        id: u.id,
+        email: u.email,
+        phone: u.phone,
+        full_name: u.full_name,
+        role: u.role,
+        points: u.points || 0,
+        level: u.level || 1,
+        badge: u.badge || 'Newcomer'
+      }
     });
+
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    console.error('[Login]', err.message);
+    res.status(500).json({
+      success: false,
+      message: 'Login failed'
+    });
   }
 });
 

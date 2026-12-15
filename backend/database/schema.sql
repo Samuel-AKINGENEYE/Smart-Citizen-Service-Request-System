@@ -4,8 +4,8 @@ USE smart_city;
 -- Users table (citizens and admins)
 CREATE TABLE IF NOT EXISTS users (
     id INT PRIMARY KEY AUTO_INCREMENT,
-    email VARCHAR(255) UNIQUE NOT NULL,
-    phone VARCHAR(20) UNIQUE NOT NULL,
+    email VARCHAR(255) UNIQUE NULL,
+    phone VARCHAR(20) UNIQUE NULL,
     password_hash VARCHAR(255) NOT NULL,
     full_name VARCHAR(255) NOT NULL,
     national_id VARCHAR(50),
@@ -14,8 +14,18 @@ CREATE TABLE IF NOT EXISTS users (
     department_id INT,
     is_verified BOOLEAN DEFAULT FALSE,
     is_active BOOLEAN DEFAULT TRUE,
-    otp_code VARCHAR(6),
-    otp_expires_at TIMESTAMP,
+    -- Email OTP
+otp_code VARCHAR(6) NULL,
+otp_expires_at TIMESTAMP NULL,
+otp_attempts INT DEFAULT 0,
+otp_last_sent_at TIMESTAMP NULL,
+
+-- SMS OTP
+sms_otp_code VARCHAR(6) NULL,
+sms_otp_expires_at TIMESTAMP NULL,
+sms_is_verified BOOLEAN DEFAULT FALSE,
+sms_otp_attempts INT DEFAULT 0,
+sms_otp_last_sent_at TIMESTAMP NULL,
     reset_token VARCHAR(255),
     reset_expires_at TIMESTAMP,
     last_login TIMESTAMP,
@@ -45,21 +55,33 @@ CREATE TABLE IF NOT EXISTS categories (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
--- Enhance existing requests table with new columns
-ALTER TABLE requests 
-ADD COLUMN IF NOT EXISTS reference_number VARCHAR(20) UNIQUE,
-ADD COLUMN IF NOT EXISTS category_id INT,
-ADD COLUMN IF NOT EXISTS citizen_id INT,
-ADD COLUMN IF NOT EXISTS status ENUM('open', 'in_progress', 'resolved', 'rejected') DEFAULT 'open',
-ADD COLUMN IF NOT EXISTS priority ENUM('low', 'medium', 'high', 'urgent') DEFAULT 'medium',
-ADD COLUMN IF NOT EXISTS assigned_to INT,
-ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMP,
-ADD COLUMN IF NOT EXISTS citizen_confirmed TINYINT(1) DEFAULT 0,
-ADD COLUMN IF NOT EXISTS citizen_confirmed_at TIMESTAMP NULL,
-ADD COLUMN IF NOT EXISTS review_deadline TIMESTAMP NULL,
-ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-ADD INDEX idx_status (status),
-ADD INDEX idx_reference (reference_number);
+-- Requests table
+CREATE TABLE IF NOT EXISTS requests (
+    id INT PRIMARY KEY AUTO_INCREMENT,
+    reference_number VARCHAR(20) UNIQUE,
+    citizen_id INT,
+    category_id INT,
+    title VARCHAR(255),
+    description TEXT NOT NULL,
+    location_address TEXT,
+    location_latitude DECIMAL(10, 8),
+    location_longitude DECIMAL(11, 8),
+    status ENUM('open', 'in_progress', 'resolved', 'rejected') DEFAULT 'open',
+    priority ENUM('low', 'medium', 'high', 'urgent') DEFAULT 'medium',
+    is_anonymous BOOLEAN DEFAULT FALSE,
+    assigned_to INT,
+    assigned_department_id INT,
+    resolved_at TIMESTAMP NULL,
+    citizen_confirmed TINYINT(1) DEFAULT 0,
+    citizen_confirmed_at TIMESTAMP NULL,
+    review_deadline TIMESTAMP NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_status (status),
+    INDEX idx_reference (reference_number),
+    INDEX idx_requests_citizen (citizen_id),
+    INDEX idx_requests_status_priority (status, priority)
+);
 
 -- Request attachments table
 CREATE TABLE IF NOT EXISTS request_attachments (

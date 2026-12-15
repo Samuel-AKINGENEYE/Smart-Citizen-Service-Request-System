@@ -3,8 +3,8 @@ USE smart_city;
 -- Users table
 CREATE TABLE IF NOT EXISTS users (
     id INT PRIMARY KEY AUTO_INCREMENT,
-    email VARCHAR(255) UNIQUE NOT NULL,
-    phone VARCHAR(20) UNIQUE NOT NULL,
+    email VARCHAR(255) UNIQUE NULL,
+    phone VARCHAR(20) UNIQUE NULL,
     password_hash VARCHAR(255) NOT NULL,
     full_name VARCHAR(255) NOT NULL,
     national_id VARCHAR(50),
@@ -13,8 +13,19 @@ CREATE TABLE IF NOT EXISTS users (
     department_id INT,
     is_verified BOOLEAN DEFAULT FALSE,
     is_active BOOLEAN DEFAULT TRUE,
-    otp_code VARCHAR(6),
-    otp_expires_at TIMESTAMP NULL,
+
+-- Email OTP
+otp_code VARCHAR(6) NULL,
+otp_expires_at TIMESTAMP NULL,
+otp_attempts INT DEFAULT 0,
+otp_last_sent_at TIMESTAMP NULL,
+
+-- SMS OTP
+sms_otp_code VARCHAR(6) NULL,
+sms_otp_expires_at TIMESTAMP NULL,
+sms_is_verified BOOLEAN DEFAULT FALSE,
+sms_otp_attempts INT DEFAULT 0,
+sms_otp_last_sent_at TIMESTAMP NULL,
     reset_token VARCHAR(255),
     reset_expires_at TIMESTAMP NULL,
     last_login TIMESTAMP NULL,

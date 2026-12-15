@@ -44,14 +44,23 @@ class ApiError extends Error {
 /* ============================================================
    AUTH
    ============================================================ */
+
 const auth = {
   async login(email, password) {
     return _request('POST', '/auth/login', { email, password });
   },
 
-  async register(full_name, email, phone, password) {
+  async register(method, full_name, email, phone, password) {
     const national_id = 'N/A';
-    return _request('POST', '/auth/register', { full_name, email, phone, password, national_id });
+
+    return _request('POST', '/auth/register', {
+      method,
+      full_name,
+      email: email || null,
+      phone: phone || null,
+      password,
+      national_id
+    });
   },
 
   async verifyOtp(email, otp) {
@@ -61,7 +70,23 @@ const auth = {
   async resendOtp(email) {
     return _request('POST', '/auth/resend-otp', { email });
   },
+
+  async forgotPassword(email) {
+    return _request('POST', '/auth/forgot-password', { email });
+  },
+
+  async verifyResetOtp(email, otp) {
+    return _request('POST', '/auth/verify-reset-otp', { email, otp });
+  },
+
+  async resetPassword(resetToken, newPassword) {
+    return _request('POST', '/auth/reset-password', {
+      resetToken,
+      newPassword
+    });
+  }
 };
+
 
 /* ============================================================
    USER / GAMIFICATION

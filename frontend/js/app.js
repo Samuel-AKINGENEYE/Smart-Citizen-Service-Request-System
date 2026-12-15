@@ -474,14 +474,27 @@ document.addEventListener('click', function(e) {
 /* ============================================================
    AUTH TABS
    ============================================================ */
+
 App.switchAuthTab = function(tab) {
-  var panels  = { signin: 'panel-signin', register: 'panel-register', otp: 'panel-otp' };
-  var tabBtns = { signin: 'tab-signin',  register: 'tab-register' };
+  var panels = {
+    signin: 'panel-signin',
+    register: 'panel-register',
+    otp: 'panel-otp',
+    'forgot-password': 'panel-forgot-password',
+    'reset-otp': 'panel-reset-otp',
+    'new-password': 'panel-new-password'
+  };
+
+  var tabBtns = {
+    signin: 'tab-signin',
+    register: 'tab-register'
+  };
 
   Object.keys(panels).forEach(function(key) {
     var el = document.getElementById(panels[key]);
     if (el) el.classList.add('hidden');
   });
+
   var target = document.getElementById(panels[tab]);
   if (target) target.classList.remove('hidden');
 
@@ -495,70 +508,190 @@ App.switchAuthTab = function(tab) {
   });
 };
 
+App.showRecoveryPanel = function(panel) {
+  App.switchAuthTab(panel);
+};
+
+/* ============================================================
+   REGISTRATION METHOD
+   ============================================================ */
+
+App.selectRegistrationMethod = function(method) {
+  var emailGroup = document.getElementById('register-email-group');
+  var phoneGroup = document.getElementById('register-phone-group');
+  var emailBtn = document.getElementById('register-email-choice');
+  var phoneBtn = document.getElementById('register-phone-choice');
+
+  if (!emailGroup || !phoneGroup || !emailBtn || !phoneBtn) {
+    return;
+  }
+
+  if (method === 'phone') {
+    emailGroup.classList.add('hidden');
+    phoneGroup.classList.remove('hidden');
+
+    phoneBtn.classList.add('hidden');
+    emailBtn.classList.remove('hidden');
+
+    Toast.show(
+      'Coming soon',
+      'Phone registration requires SMS verification, which is not yet available.',
+      'info'
+    );
+    return;
+  }
+
+  phoneGroup.classList.add('hidden');
+  emailGroup.classList.remove('hidden');
+
+  emailBtn.classList.add('hidden');
+  phoneBtn.classList.remove('hidden');
+};
+
 /* ============================================================
    SIGN IN
    ============================================================ */
+
 function handleSignIn(e) {
   e.preventDefault();
+
   var emailEl = document.getElementById('signin-email');
-  var pwEl    = document.getElementById('signin-password');
-  var emailOk = Validator.validate(emailEl, 'email',    'signin-email-err',    'signin-email-icon');
-  var pwOk    = Validator.validate(pwEl,    'password', 'signin-password-err', null);
-  if (!emailOk || !pwOk) return;
+  var pwEl = document.getElementById('signin-password');
+
+  var identifier = emailEl.value.trim();
+  var isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(identifier);
+  var isPhone = /^\+?[1-9]\d{7,14}$/.test(identifier);
+
+  var identifierOk = isEmail || isPhone;
+
+  if (!identifierOk) {
+    emailEl.classList.add('input-invalid');
+
+    var errorEl = document.getElementById('signin-email-err');
+    if (errorEl) {
+      errorEl.textContent =
+        'Enter a valid email address or phone number.';
+    }
+
+    return;
+  }
+
+  emailEl.classList.remove('input-invalid');
+
+  var errorEl = document.getElementById('signin-email-err');
+  if (errorEl) errorEl.textContent = '';
+
+  var pwOk = Validator.validate(
+    pwEl,
+    'password',
+    'signin-password-err',
+    null
+  );
+
+  if (!pwOk) return;
 
   setButtonLoading('signin-btn', true);
   hideError('signin-error');
 
-  API.auth.login(emailEl.value.trim(), pwEl.value)
+  API.auth.login(identifier, pwEl.value)
     .then(function(data) {
       console.log('[Auth] login response:', data);
+
       state.token = data.token;
-      state.user  = data.user;
+      state.user = data.user;
+
       localStorage.setItem('token', data.token);
       localStorage.setItem('user', JSON.stringify(data.user));
+
       return enterApp();
     })
     .catch(function(err) {
-      showError('signin-error', 'signin-error-text', err.message || 'Login failed. Check your credentials.');
+      showError(
+        'signin-error',
+        'signin-error-text',
+        err.message || 'Login failed. Check your credentials.'
+      );
     })
-    .finally(function() { setButtonLoading('signin-btn', false); });
+    .finally(function() {
+      setButtonLoading('signin-btn', false);
+    });
 }
+
 
 /* ============================================================
    REGISTER
    ============================================================ */
 function handleRegister(e) {
   e.preventDefault();
-  var nameEl  = document.getElementById('reg-name');
+
+  var nameEl = document.getElementById('reg-name');
   var emailEl = document.getElementById('reg-email');
-  var phoneEl = document.getElementById('reg-phone');
-  var pwEl    = document.getElementById('reg-password');
+  var pwEl = document.getElementById('reg-password');
+  var phoneGroup = document.getElementById('register-phone-group');
+
+  // Phone registration is not enabled until SMS integration is ready.
+  if (phoneGroup && !phoneGroup.classList.contains('hidden')) {
+    Toast.show(
+      'Coming soon',
+      'Phone registration will be available after SMS verification is integrated.',
+      'info'
+    );
+    return;
+  }
 
   var results = [
-    Validator.validate(nameEl,  'name',     'reg-name-err',     'reg-name-icon'),
-    Validator.validate(emailEl, 'email',    'reg-email-err',    'reg-email-icon'),
-    Validator.validate(phoneEl, 'phone',    'reg-phone-err',    'reg-phone-icon'),
-    Validator.validate(pwEl,    'password', 'reg-password-err', null),
+    Validator.validate(nameEl, 'name', 'reg-name-err', 'reg-name-icon'),
+    Validator.validate(emailEl, 'email', 'reg-email-err', 'reg-email-icon'),
+    Validator.validate(pwEl, 'password', 'reg-password-err', null),
   ];
+
   if (results.some(function(r) { return !r; })) return;
 
   setButtonLoading('register-btn', true);
   hideError('register-error');
 
   var registeredEmail = emailEl.value.trim();
-  API.auth.register(nameEl.value.trim(), registeredEmail, phoneEl.value.trim(), pwEl.value)
+
+  API.auth.register(
+    'email',
+    nameEl.value.trim(),
+    registeredEmail,
+    '',
+    pwEl.value
+  )
     .then(function() {
       var otpInput = document.getElementById('otp-input');
-      if (otpInput) { otpInput.dataset.email = registeredEmail; otpInput.value = ''; }
+
+      if (otpInput) {
+        otpInput.dataset.email = registeredEmail;
+        otpInput.value = '';
+      }
+
       var otpEmailDisplay = document.getElementById('otp-email-display');
-      if (otpEmailDisplay) otpEmailDisplay.textContent = registeredEmail;
-      Toast.show('Account created! ✉️', 'A 6-digit code was sent to ' + registeredEmail, 'success');
+
+      if (otpEmailDisplay) {
+        otpEmailDisplay.textContent = registeredEmail;
+      }
+
+      Toast.show(
+        'Account created! ✉️',
+        'A 6-digit code was sent to ' + registeredEmail,
+        'success'
+      );
+
       App.switchAuthTab('otp');
     })
-    .catch(function(err) { showError('register-error', 'register-error-text', err.message || 'Registration failed'); })
-    .finally(function() { setButtonLoading('register-btn', false); });
+    .catch(function(err) {
+      showError(
+        'register-error',
+        'register-error-text',
+        err.message || 'Registration failed'
+      );
+    })
+    .finally(function() {
+      setButtonLoading('register-btn', false);
+    });
 }
-
 /* ============================================================
    VERIFY OTP
    ============================================================ */
@@ -566,8 +699,10 @@ App.verifyOtp = function() {
   var otpInput = document.getElementById('otp-input');
   var email    = otpInput ? otpInput.dataset.email : '';
   var otp      = otpInput ? otpInput.value.trim()  : '';
-  if (!otp || otp.length < 6) { Toast.show('Invalid code', 'Please enter the 6-digit code from your email.', 'error'); return; }
-
+  if (!email || !/^\d{6}$/.test(otp)) {
+  Toast.show('Invalid code', 'Please enter the complete 6-digit code from your email.', 'error');
+  return;
+}
   setButtonLoading('verify-btn', true);
   API.auth.verifyOtp(email, otp)
     .then(function() {
@@ -577,6 +712,118 @@ App.verifyOtp = function() {
     .catch(function(err) { Toast.show('Verification failed', err.message, 'error'); })
     .finally(function() { setButtonLoading('verify-btn', false); });
 };
+
+/* ============================================================
+   FORGOT PASSWORD / PASSWORD RESET
+   ============================================================ */
+
+var passwordResetEmail = '';
+var passwordResetToken = '';
+
+App.forgotPassword = function() {
+  var emailInput = document.getElementById('forgot-email');
+  var email = emailInput ? emailInput.value.trim().toLowerCase() : '';
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    Toast.show('Invalid email', 'Enter a valid email address.', 'error');
+    return;
+  }
+
+  passwordResetEmail = email;
+
+  setButtonLoading('forgot-password-btn', true);
+
+  API.auth.forgotPassword(email)
+    .then(function() {
+      document.getElementById('reset-email-display').textContent = email;
+      document.getElementById('reset-otp-input').value = '';
+      App.switchAuthTab('reset-otp');
+
+      Toast.show(
+        'Request submitted',
+        'If an account exists for that email, a reset code will be sent.',
+        'info'
+      );
+    })
+    .catch(function(err) {
+      Toast.show('Request failed', err.message || 'Could not request a reset code.', 'error');
+    })
+    .finally(function() {
+      setButtonLoading('forgot-password-btn', false);
+    });
+};
+
+App.verifyPasswordResetOtp = function() {
+  var otpInput = document.getElementById('reset-otp-input');
+  var otp = otpInput ? otpInput.value.trim() : '';
+
+  if (!passwordResetEmail || !/^\d{6}$/.test(otp)) {
+    Toast.show('Invalid code', 'Enter the complete 6-digit reset code.', 'error');
+    return;
+  }
+
+  setButtonLoading('verify-reset-btn', true);
+
+  API.auth.verifyResetOtp(passwordResetEmail, otp)
+    .then(function(data) {
+      passwordResetToken = data.resetToken;
+      App.switchAuthTab('new-password');
+      Toast.show('Email verified', 'Now create your new password.', 'success');
+    })
+    .catch(function(err) {
+      Toast.show('Verification failed', err.message || 'Invalid or expired code.', 'error');
+    })
+    .finally(function() {
+      setButtonLoading('verify-reset-btn', false);
+    });
+};
+
+App.submitNewPassword = function() {
+  var passwordInput = document.getElementById('new-password');
+  var confirmInput = document.getElementById('confirm-new-password');
+
+  var password = passwordInput ? passwordInput.value : '';
+  var confirmPassword = confirmInput ? confirmInput.value : '';
+
+  if (!passwordResetToken) {
+    Toast.show('Session expired', 'Please request a new reset code.', 'error');
+    App.switchAuthTab('forgot-password');
+    return;
+  }
+
+  if (password.length < 8) {
+    Toast.show('Weak password', 'Password must contain at least 8 characters.', 'error');
+    return;
+  }
+
+  if (password !== confirmPassword) {
+    Toast.show('Passwords do not match', 'Please enter the same password twice.', 'error');
+    return;
+  }
+
+  setButtonLoading('save-new-password-btn', true);
+
+  API.auth.resetPassword(passwordResetToken, password)
+    .then(function() {
+      passwordResetToken = '';
+      passwordResetEmail = '';
+
+      passwordInput.value = '';
+      confirmInput.value = '';
+
+      document.getElementById('signin-email').value = '';
+      App.switchAuthTab('signin');
+
+      Toast.show('Password changed!', 'You can now sign in with your new password.', 'success');
+    })
+    .catch(function(err) {
+      Toast.show('Password reset failed', err.message || 'Please try again.', 'error');
+    })
+    .finally(function() {
+      setButtonLoading('save-new-password-btn', false);
+    });
+};
+
 
 /* ============================================================
    ENTER APP
@@ -2109,6 +2356,32 @@ document.addEventListener('DOMContentLoaded', function() {
   var registerForm = document.getElementById('register-form');
   if (signinForm)   signinForm.addEventListener('submit',   handleSignIn);
   if (registerForm) registerForm.addEventListener('submit', handleRegister);
+
+var forgotPasswordForm = document.getElementById('forgot-password-form');
+var resetOtpForm = document.getElementById('reset-otp-form');
+var newPasswordForm = document.getElementById('new-password-form');
+
+if (forgotPasswordForm) {
+  forgotPasswordForm.addEventListener('submit', function(e) {
+    e.preventDefault();
+    App.forgotPassword();
+  });
+}
+
+if (resetOtpForm) {
+  resetOtpForm.addEventListener('submit', function(e) {
+    e.preventDefault();
+    App.verifyPasswordResetOtp();
+  });
+}
+
+if (newPasswordForm) {
+  newPasswordForm.addEventListener('submit', function(e) {
+    e.preventDefault();
+    App.submitNewPassword();
+  });
+}
+
 
   var validationMap = [
     ['signin-email',    'email',    'signin-email-err',    'signin-email-icon'],
