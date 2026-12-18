@@ -13,6 +13,16 @@ const fs         = require('fs');
 const crypto     = require('crypto');
 const nodemailer = require('nodemailer');
 
+let fileTypeFromFile;
+
+async function getFileType(filePath) {
+  if (!fileTypeFromFile) {
+    ({ fileTypeFromFile } = await import('file-type'));
+  }
+
+  return fileTypeFromFile(filePath);
+}
+
 const app  = express();
 app.set('trust proxy', 1);
 
@@ -174,12 +184,63 @@ const storage = multer.diskStorage({
     cb(null, uniq + path.extname(file.originalname));
   },
 });
+
 const upload = multer({
   storage,
-  limits: { fileSize: 10 * 1024 * 1024 },
-  fileFilter: (req, file, cb) =>
-    file.mimetype.startsWith('image/') ? cb(null, true) : cb(new Error('Only images allowed')),
+  limits: {
+    fileSize: 10 * 1024 * 1024, // 10 MB per file
+    files: 5
+  },
+  fileFilter: (req, file, cb) => {
+    const allowedTypes = [
+      'image/jpeg',
+      'image/png',
+      'image/webp'
+    ];
+
+    if (!allowedTypes.includes(file.mimetype)) {
+      return cb(
+        new Error('Only JPEG, PNG, and WebP images are allowed')
+      );
+    }
+
+    cb(null, true);
+  }
 });
+
+
+const uploadRequestAttachments = (req, res, next) => {
+  upload.array('attachments', 5)(req, res, async (err) => {
+    if (!err) return next();
+
+    console.error('[Upload Validation]', err.message);
+
+    // Remove files that Multer may have saved before an upload failed.
+    for (const file of req.files || []) {
+      if (!file?.path) continue;
+
+      try {
+        await fs.promises.unlink(file.path);
+      } catch (cleanupError) {
+        if (cleanupError.code !== 'ENOENT') {
+          console.error('[Upload Cleanup]', cleanupError.message);
+        }
+      }
+    }
+
+    return res.status(400).json({
+      success: false,
+      message: err.message === 'Only JPEG, PNG, and WebP images are allowed'
+        ? err.message
+        : err.code === 'LIMIT_FILE_SIZE'
+          ? 'Each attachment must be 10 MB or smaller.'
+          : err.code === 'LIMIT_FILE_COUNT'
+            ? 'You can upload a maximum of 5 attachments.'
+            : 'Invalid attachment. Please check your files.'
+    });
+  });
+};
+
 
 // ========================
 // AUTH MIDDLEWARE
@@ -833,12 +894,26 @@ app.get('/api/categories', async (req, res) => {
 // ========================
 
 // Submit request
-app.post('/api/requests', authenticateToken, upload.array('attachments', 5), async (req, res) => {
+app.post('/api/requests', authenticateToken, uploadRequestAttachments, async (req, res) => {
   try {
     const { category_id, title, description, location_address, priority } = req.body;
+  if (!title || !description) {
+     throw new Error('Title and description are required');
+}
+    const allowedTypes = ['jpg', 'png', 'webp'];
+
+    for (const file of req.files || []) {
+      const detectedType = await getFileType(file.path);
+
+      if (
+        !detectedType ||
+        !allowedTypes.includes(detectedType.ext) ||
+        !['image/jpeg', 'image/png', 'image/webp'].includes(detectedType.mime)
+      ) {
+        throw new Error(`Invalid image file: ${file.originalname}`);
+      }
+    }
     const citizenId = req.user.userId;
-    if (!title || !description)
-      return res.status(400).json({ success: false, message: 'Title and description are required' });
 
     const refNum = 'SCRS-' + Date.now().toString().slice(-6) + '-' + String(Math.floor(Math.random() * 100)).padStart(2, '0');
 
@@ -895,7 +970,32 @@ app.post('/api/requests', authenticateToken, upload.array('attachments', 5), asy
       request: createdRequest || null,
     });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    // Delete uploaded files if request processing fails
+    for (const file of req.files || []) {
+      try {
+        await fs.promises.unlink(file.path);
+      } catch (cleanupError) {
+        console.error('[Upload Cleanup]', cleanupError.message);
+      }
+    }
+
+    console.error('[Create Request]', err.message);
+
+   if (
+  err.message === 'Only JPEG, PNG, and WebP images are allowed' ||
+  err.message.startsWith('Invalid image file:') ||
+  err.message === 'Title and description are required'
+) {
+  return res.status(400).json({
+    success: false,
+    message: err.message
+  });
+}
+
+return res.status(500).json({
+  success: false,
+  message: 'Unable to submit request. Please try again later.'
+});
   }
 });
 
