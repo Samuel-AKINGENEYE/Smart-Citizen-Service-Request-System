@@ -279,3 +279,71 @@ GitHub Issues are used to track the PRD-based roadmap:
 ## License
 
 License information has not yet been published for this project.
+
+## Backend Testing
+
+The backend uses Jest and Supertest for API integration testing against an isolated MySQL test database.
+
+### Test Coverage
+
+Current integration tests cover:
+
+- Login with valid and invalid credentials
+- Missing login credentials
+- JWT authentication and rejection of invalid tokens
+- Citizen request creation and validation
+- Listing and retrieving citizen requests
+- Request ownership and authorization
+- Updating, confirming, rating, and deleting requests
+- Admin access restrictions
+- Admin request status and priority updates
+
+Registration input-validation tests are included; email delivery and OTP verification tests are not included yet.
+
+### Run Tests Locally
+
+1. Install dependencies from the repository root:
+
+```bash
+npm ci
+```
+
+2. Create the isolated test database:
+
+```sql
+CREATE DATABASE smart_city_test;
+```
+
+3. Grant your local MySQL test user access to `smart_city_test`.
+
+4. Ensure `backend/.env` contains your local MySQL connection credentials. The test setup loads these credentials but forces the database name to `smart_city_test`.
+
+5. Import the test schema:
+
+```bash
+mysql -u <database-user> -p smart_city_test < backend/tests/fixtures/schema.sql
+```
+
+6. Run the integration tests from the repository root:
+
+```bash
+npm test --workspace=backend
+```
+
+### GitHub Actions CI
+
+The `Backend API Tests` workflow runs automatically on:
+
+- Pull requests targeting `main`
+- Pushes to `main`
+
+GitHub Actions provisions a temporary MySQL 8.0 service, imports the test schema, installs dependencies, and runs the backend integration tests.
+
+CI uses isolated test credentials and does not require production database credentials.
+
+### Test Safety
+
+- Tests must run against `smart_city_test`.
+- Test accounts and requests are temporary and cleaned up after each suite.
+- Test email transport does not send real emails.
+- Never use production credentials or production databases for integration tests.

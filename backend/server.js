@@ -1,5 +1,7 @@
 // build: 2026-05-17
-require('dotenv').config();
+if (process.env.NODE_ENV !== 'test') {
+  require('dotenv').config();
+}
 const express    = require('express');
 const cors       = require('cors');
 const helmet     = require('helmet');
@@ -36,8 +38,16 @@ const limiter = rateLimit({
 app.use(limiter);
 app.use(helmet());
 
+const IS_TEST = process.env.NODE_ENV === 'test';
+
 const PORT = process.env.PORT || 3000;
+
+if (IS_TEST && process.env.DB_NAME !== 'smart_city_test') {
+  throw new Error('Tests must use the smart_city_test database');
+}
+
 const JWT_SECRET = process.env.JWT_SECRET;
+
 if (!JWT_SECRET) {
   throw new Error('JWT_SECRET is missing from environment variables');
 }
@@ -77,13 +87,15 @@ async function q(sql, params = []) {
 // ========================
 // EMAIL
 // ========================
-const mailer = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: process.env.EMAIL_USER || '',
-    pass: process.env.EMAIL_PASS || '',
-  },
-});
+const mailer = IS_TEST
+  ? nodemailer.createTransport({ jsonTransport: true })
+  : nodemailer.createTransport({
+      service: 'gmail',
+      auth: {
+        user: process.env.EMAIL_USER || '',
+        pass: process.env.EMAIL_PASS || '',
+      },
+    });
 
 async function sendOtpEmail(toEmail, toName, otp) {
   if (!process.env.EMAIL_USER) {
@@ -1478,9 +1490,15 @@ app.use((err, req, res, next) => {
   res.status(500).json({ success: false, message: 'Internal server error' });
 });
 
-app.listen(PORT, async () => {
-  console.log(`✅ SCRS API running on port ${PORT}`);
-  await initDb().catch(err => console.error('[DB] Init failed:', err.message));
-});
+if (require.main === module) {
+  app.listen(PORT, async () => {
+    console.log(`✅ SCRS API running on port ${PORT}`);
+    await initDb().catch(err =>
+      console.error('[DB] Init failed:', err.message)
+    );
+  });
+}
 
 module.exports = app;
+module.exports.pool = pool;
+module.exports.initDb = initDb;
