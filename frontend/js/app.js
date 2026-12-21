@@ -595,8 +595,6 @@ function handleSignIn(e) {
 
   API.auth.login(identifier, pwEl.value)
     .then(function(data) {
-      console.log('[Auth] login response:', data);
-
       state.token = data.token;
       state.user = data.user;
 
@@ -830,7 +828,6 @@ App.submitNewPassword = function() {
    ============================================================ */
 function enterApp() {
   var authView = document.getElementById('auth-view');
-  console.log('[App] enterApp(), user=', state.user, 'token=', state.token);
   return new Promise(function(resolve) {
     if (authView) {
       authView.classList.add('fade-out');
@@ -2194,13 +2191,56 @@ function initPhotoUpload() {
   photoInput.addEventListener('change', function(e) { addPhotos(Array.from(e.target.files)); photoInput.value = ''; });
 }
 
+
 function addPhotos(files) {
-  var images = files.filter(function(f) { return f.type.startsWith('image/'); });
-  if (state.form.photos.length + images.length > 5) {
-    Toast.show('Too many photos', 'Maximum 5 photos allowed.', 'warning');
-    images = images.slice(0, 5 - state.form.photos.length);
+  var MAX_FILE_SIZE = 10 * 1024 * 1024;
+  var MAX_TOTAL_SIZE = 25 * 1024 * 1024;
+  var MAX_FILES = 5;
+
+  var allowedTypes = ['image/jpeg', 'image/png', 'image/webp'];
+
+  var images = files.filter(function(file) {
+  if (!allowedTypes.includes(file.type)) {
+    Toast.show(
+      'Invalid file',
+      file.name + ' is not a supported image. Use JPEG, PNG, or WebP.',
+      'warning'
+    );
+    return false;
   }
+  return true;
+});
+
   images.forEach(function(file) {
+    if (file.size > MAX_FILE_SIZE) {
+      Toast.show(
+        'File too large',
+        file.name + ' is ' + formatBytes(file.size) +
+        '. Maximum allowed is 10 MB.',
+        'warning'
+      );
+      return;
+    }
+
+    if (state.form.photos.length >= MAX_FILES) {
+      Toast.show('Too many photos', 'Maximum 5 photos allowed.', 'warning');
+      return;
+    }
+
+    var currentTotal = state.form.photos.reduce(function(total, photo) {
+      return total + photo.size;
+    }, 0);
+
+    if (currentTotal + file.size > MAX_TOTAL_SIZE) {
+      Toast.show(
+        'Total upload size exceeded',
+        'Combined attachment size cannot exceed 25 MB. Current size: ' +
+        formatBytes(currentTotal) + '.',
+        'warning'
+      );
+      return;
+    }
+
     var index = state.form.photos.length;
     state.form.photos.push(file);
     renderPhotoThumb(file, index);
@@ -2419,7 +2459,6 @@ if (newPasswordForm) {
 
   var savedToken = localStorage.getItem('token');
   var savedUser  = localStorage.getItem('user');
-  console.log('[App] savedToken present?', !!savedToken);
   if (savedToken && savedUser) {
     try {
       state.token = savedToken;
