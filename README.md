@@ -141,11 +141,30 @@ DB_NAME=smart_city
 
 EMAIL_USER=<gmail-address>
 EMAIL_PASS=<gmail-app-password>
+
+FRONTEND_URL=http://localhost:3000
 ```
 
-Without `EMAIL_USER`, the backend logs OTP codes in development mode instead of sending email.
+The following variables are used by the backend:
 
-> Never commit `.env` files or real database credentials. For production, rotate any credentials that may have been used in an earlier configuration.
+| Variable | Purpose |
+|---|---|
+| `JWT_SECRET` | Signs authentication tokens |
+| `DB_HOST` | Database hostname |
+| `DB_PORT` | Database port (default: 3306) |
+| `DB_USER` | Database username |
+| `DB_PASSWORD` | Database password |
+| `DB_NAME` | Database name |
+| `BASE_URL` | Public backend URL |
+| `FRONTEND_URL` | Trusted frontend origin(s), comma-separated |
+| `EMAIL_USER` | Email sender account |
+| `EMAIL_PASS` | Email provider app password |
+
+`PORT` defaults to `3000` when not provided.
+
+In development, email credentials are optional. However, OTP email verification and password-reset email delivery require a configured email service. In production, JWT_SECRET, database variables, BASE_URL, FRONTEND_URL, EMAIL_USER and EMAIL_PASS are mandatory.
+
+> Never commit `.env` files or real credentials. Use your hosting provider's environment-variable settings for production. Rotate credentials that may have been exposed previously.
 
 ### 4. Install and start
 
@@ -229,6 +248,7 @@ Core tables include:
 - `DB_NAME`
 - `EMAIL_USER`
 - `EMAIL_PASS`
+- `FRONTEND_URL` (comma-separated list of trusted frontend origins)
 
 The backend build command is `cd backend && npm install`; the start command is `cd backend && node server.js`.
 
