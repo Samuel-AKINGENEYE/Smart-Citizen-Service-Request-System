@@ -454,8 +454,12 @@ app.post('/api/auth/verify-otp', async (req, res) => {
       });
     }
 
-    if (!u.otp_code || !u.otp_expires_at ||
-        new Date() > new Date(u.otp_expires_at)) {
+    const [expiryCheck] = await q(
+      "SELECT otp_expires_at > NOW() AS is_valid FROM users WHERE id = ?",
+      [u.id]
+    );
+
+    if (!u.otp_code || !expiryCheck || !Number(expiryCheck.is_valid)) {
       return res.status(400).json({
         success: false,
         message: 'OTP expired. Request a new code.'

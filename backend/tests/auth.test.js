@@ -9,6 +9,7 @@ describe('Authentication API', () => {
   let citizenId;
   let citizenEmail;
   let validToken;
+  const otpUserIds = [];
 
   const testPassword = 'TestPassword123!';
 
@@ -56,6 +57,10 @@ describe('Authentication API', () => {
   afterAll(async () => {
     if (citizenId) {
       await pool.execute('DELETE FROM users WHERE id = ?', [citizenId]);
+    }
+
+    for (const userId of otpUserIds) {
+      await pool.execute("DELETE FROM users WHERE id = ?", [userId]);
     }
 
     await pool.end();
@@ -145,6 +150,102 @@ describe('Authentication API', () => {
 
     expect(response.status).toBe(409);
   });
+  test('should register an email account and verify its OTP', async () => {
+    const unique = `${Date.now()}-${Math.floor(Math.random() * 100000)}`;
+    const email = `jest-otp-${unique}@example.test`;
+
+    const registration = await request(app)
+      .post('/api/auth/register')
+      .send({
+        method: 'email',
+        email,
+        full_name: 'Jest OTP Citizen',
+        password: 'TestPassword123!',
+        national_id: `JEST-OTP-${unique}`
+      });
+
+    expect(registration.status).toBe(201);
+    expect(registration.body.success).toBe(true);
+
+    const userId = registration.body.userId;
+    otpUserIds.push(userId);
+
+    const [users] = await pool.execute(
+      'SELECT otp_code, is_verified FROM users WHERE id = ?',
+      [userId]
+    );
+
+    expect(users[0].is_verified).toBe(0);
+    expect(users[0].otp_code).toMatch(/^\d{6}$/);
+
+    const wrongOtp = users[0].otp_code === '000000' ? '000001' : '000000';
+
+    const incorrect = await request(app)
+      .post('/api/auth/verify-otp')
+      .send({ email, otp: wrongOtp });
+
+    expect(incorrect.status).toBe(400);
+    expect(incorrect.body.message).toBe('Incorrect verification code');
+
+    const verified = await request(app)
+      .post('/api/auth/verify-otp')
+      .send({ email, otp: users[0].otp_code });
+
+    expect(verified.status).toBe(200);
+    expect(verified.body.success).toBe(true);
+
+    const [updated] = await pool.execute(
+      'SELECT is_verified, otp_code, otp_expires_at, otp_attempts, points FROM users WHERE id = ?',
+      [userId]
+    );
+
+    expect(updated[0].is_verified).toBe(1);
+    expect(updated[0].otp_code).toBeNull();
+    expect(updated[0].otp_expires_at).toBeNull();
+    expect(updated[0].otp_attempts).toBe(0);
+    expect(updated[0].points).toBe(5);
+  });
+
+  test('should reject an expired email OTP', async () => {
+    const unique = `${Date.now()}-${Math.floor(Math.random() * 100000)}`;
+    const email = `jest-otp-expired-${unique}@example.test`;
+
+    const registration = await request(app)
+      .post('/api/auth/register')
+      .send({
+        method: 'email',
+        email,
+        full_name: 'Jest Expired OTP Citizen',
+        password: 'TestPassword123!',
+        national_id: `JEST-OTP-EXP-${unique}`
+      });
+
+    expect(registration.status).toBe(201);
+
+    const userId = registration.body.userId;
+    otpUserIds.push(userId);
+
+    const [users] = await pool.execute(
+      'SELECT otp_code FROM users WHERE id = ?',
+      [userId]
+    );
+
+    expect(users[0].otp_code).toMatch(/^\d{6}$/);
+
+    await pool.execute(
+      'UPDATE users SET otp_expires_at = DATE_SUB(NOW(), INTERVAL 1 MINUTE) WHERE id = ?',
+      [userId]
+    );
+
+    const response = await request(app)
+      .post('/api/auth/verify-otp')
+      .send({ email, otp: users[0].otp_code });
+
+    expect(response.status).toBe(400);
+    expect(response.body.success).toBe(false);
+    expect(response.body.message).toMatch(/expired/i);
+  });
+
   test('should reject login when credentials are missing', async () => {
     const response = await request(app)
       .post('/api/auth/login')
