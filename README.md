@@ -251,6 +251,30 @@ If the API domain changes, update `API_URL` in `frontend/js/api.js` or provide `
 - Add password-reset, refresh-token, automated testing, and audit logging before broad production use.
 - Enforce HTTPS and rotate SMTP/database credentials regularly.
 
+
+## Backend Integration Tests
+
+The backend integration tests use an isolated MySQL database named `smart_city_test`. Never use a development or production database for tests.
+
+### Prerequisites
+
+- Node.js 22 or later
+- npm
+- Docker
+
+### Setup
+
+1. Start a dedicated MySQL 8 test database on port 3307.
+2. Copy `backend/.env.test.example` to `backend/.env.test` and configure its credentials.
+3. From the repository root, run `npm ci`.
+4. Run `npm test --workspace backend`.
+
+The test setup loads the schema and resets the isolated test database before running integration tests.
+
+### Continuous Integration
+
+GitHub Actions runs backend integration tests on pushes to `main` and pull requests targeting `main`, using a fresh MySQL 8 service.
+
 ## Roadmap
 
 GitHub Issues are used to track the PRD-based roadmap:

@@ -58,6 +58,15 @@ app.use('/uploads', express.static(UPLOAD_DIR));
 // ========================
 // DATABASE
 // ========================
+if (
+  process.env.NODE_ENV === 'test' &&
+  process.env.DB_NAME !== 'smart_city_test'
+) {
+  throw new Error(
+    'Safety check failed: tests may only use the smart_city_test database'
+  );
+}
+
 const pool = mysql.createPool({
   host: process.env.DB_HOST,
   user: process.env.DB_USER,
@@ -77,22 +86,30 @@ async function q(sql, params = []) {
 // ========================
 // EMAIL
 // ========================
-const mailer = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: process.env.EMAIL_USER || '',
-    pass: process.env.EMAIL_PASS || '',
-  },
-});
+const mailer = process.env.EMAIL_HOST
+  ? nodemailer.createTransport({
+      host: process.env.EMAIL_HOST,
+      port: Number(process.env.EMAIL_PORT || 1025),
+      secure: process.env.EMAIL_SECURE === 'true',
+    })
+  : process.env.EMAIL_USER && process.env.EMAIL_PASS
+    ? nodemailer.createTransport({
+        service: 'gmail',
+        auth: {
+          user: process.env.EMAIL_USER,
+          pass: process.env.EMAIL_PASS,
+        },
+      })
+    : null;
 
 async function sendOtpEmail(toEmail, toName, otp) {
-  if (!process.env.EMAIL_USER) {
+  if (!process.env.EMAIL_HOST && !process.env.EMAIL_USER) {
     console.log(`[Email] DEV MODE — OTP for ${toEmail}: ${otp}`);
     return true;
   }
   try {
     await mailer.sendMail({
-      from: `"Smart Citizen System" <${process.env.EMAIL_USER}>`,
+      from: `"Smart Citizen System" <${process.env.EMAIL_USER || "no-reply@scrs.local"}>`,
       to:   toEmail,
       subject: 'Your Smart Citizen Verification Code',
       html: `
@@ -442,8 +459,12 @@ app.post('/api/auth/verify-otp', async (req, res) => {
       });
     }
 
-    if (!u.otp_code || !u.otp_expires_at ||
-        new Date() > new Date(u.otp_expires_at)) {
+    const [expiryCheck] = await q(
+      'SELECT otp_expires_at > NOW() AS is_valid FROM users WHERE id = ?',
+      [u.id]
+    );
+
+    if (!u.otp_code || !expiryCheck || !Number(expiryCheck.is_valid)) {
       return res.status(400).json({
         success: false,
         message: 'OTP expired. Request a new code.'
@@ -1478,9 +1499,26 @@ app.use((err, req, res, next) => {
   res.status(500).json({ success: false, message: 'Internal server error' });
 });
 
-app.listen(PORT, async () => {
-  console.log(`✅ SCRS API running on port ${PORT}`);
-  await initDb().catch(err => console.error('[DB] Init failed:', err.message));
-});
+async function startServer() {
+  await initDb();
+
+  const server = app.listen(PORT, () => {
+    console.log(`✅ SCRS API running on port ${PORT}`);
+  });
+
+  return server;
+}
+
+// Preserve the Express app as the default module export.
+app.pool = pool;
+app.initDb = initDb;
+app.startServer = startServer;
+
+if (require.main === module) {
+  startServer().catch(err => {
+    console.error('[DB] Startup failed:', err.message);
+    process.exit(1);
+  });
+}
 
 module.exports = app;

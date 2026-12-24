@@ -5,3 +5,6 @@ uploads/
 .DS_Store
 backend/uploads/
 frontend/.vercel/
+
+# Test environment files
+backend/.env.test
