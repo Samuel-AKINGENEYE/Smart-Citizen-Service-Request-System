@@ -2,5 +2,10 @@
   "private": true,
   "workspaces": [
     "backend"
-  ]
+  ],
+  "overrides": {
+    "express": {
+      "qs": "^6.17.2"
+    }
+  }
 }

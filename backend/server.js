@@ -14,6 +14,7 @@ const path       = require('path');
 const fs         = require('fs');
 const crypto     = require('crypto');
 const nodemailer = require('nodemailer');
+const sharp     = require('sharp');
 
 let fileTypeFromFile;
 
@@ -23,6 +24,62 @@ async function getFileType(filePath) {
   }
 
   return fileTypeFromFile(filePath);
+}
+
+async function secureProcessImage(filePath, expectedMimeType) {
+  const detectedType = await getFileType(filePath);
+
+  const allowedFormats = {
+    jpg: 'image/jpeg',
+    png: 'image/png',
+    webp: 'image/webp',
+  };
+
+  if (
+    !detectedType ||
+    allowedFormats[detectedType.ext] !== detectedType.mime
+  ) {
+    throw new Error('Invalid image format');
+  }
+
+   if (detectedType.mime !== expectedMimeType) {
+    throw new Error('Image MIME type does not match file contents');
+  }
+
+  const image = sharp(filePath, {
+    failOn: 'error',
+    limitInputPixels: 36_000_000,
+  });
+
+  const processedPath = `${filePath}.processed`;
+
+  try {
+    const metadata = await image.metadata();
+
+    if (
+      !metadata.width ||
+      !metadata.height ||
+      metadata.width > 6000 ||
+      metadata.height > 6000
+    ) {
+      throw new Error('Invalid image dimensions');
+    }
+
+    const output = image.rotate();
+
+    if (detectedType.ext === 'jpg') {
+      await output.jpeg({ quality: 85 }).toFile(processedPath);
+    } else if (detectedType.ext === 'png') {
+      await output.png({ compressionLevel: 8 }).toFile(processedPath);
+    } else {
+      await output.webp({ quality: 85 }).toFile(processedPath);
+    }
+
+    await fs.promises.rename(processedPath, filePath);
+  } catch (error) {
+    await fs.promises.unlink(processedPath).catch(() => {});
+    throw error;
+  }
 }
 
 const app  = express();
@@ -68,11 +125,19 @@ app.use('/uploads', express.static(UPLOAD_DIR));
 // ========================
 // DATABASE
 // ========================
+const databaseName =
+  process.env.NODE_ENV === 'test'
+    ? process.env.TEST_DB_NAME
+    : process.env.DB_NAME;
+
+if (process.env.NODE_ENV === 'test' && databaseName !== 'smart_city_test') {
+  throw new Error('Tests must use the smart_city_test database');
+}
 const pool = mysql.createPool({
   host: process.env.DB_HOST,
   user: process.env.DB_USER,
   password: process.env.DB_PASSWORD,
-  database: process.env.DB_NAME,
+  database: databaseName,
   port: Number(process.env.DB_PORT || 3306),
   waitForConnections: true,
   connectionLimit: 10,
@@ -189,106 +254,193 @@ async function sendResponseNotification(toEmail, toName, refNumber, responseMsg)
 // ========================
 // FILE UPLOAD
 // ========================
+
+const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MB per file
+const MAX_TOTAL_SIZE = 25 * 1024 * 1024; // 25 MB per request
+const MAX_FILES = 5;
+
+const MIME_EXTENSIONS = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+};
+
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, UPLOAD_DIR),
-  filename:    (req, file, cb) => {
-    const uniq = Date.now() + '-' + Math.round(Math.random() * 1e9);
-    cb(null, uniq + path.extname(file.originalname));
+
+  filename: (req, file, cb) => {
+    const extension = MIME_EXTENSIONS[file.mimetype];
+
+    if (!extension) {
+      return cb(new Error('Only JPEG, PNG, and WebP images are allowed'));
+    }
+
+    const filename = crypto.randomBytes(16).toString('hex') + extension;
+    cb(null, filename);
   },
 });
 
 const upload = multer({
   storage,
   limits: {
-    fileSize: 10 * 1024 * 1024, // 10 MB per file
-    files: 5
+    fileSize: MAX_FILE_SIZE,
+    files: MAX_FILES,
   },
   fileFilter: (req, file, cb) => {
-    const allowedTypes = [
-      'image/jpeg',
-      'image/png',
-      'image/webp'
-    ];
-
-    if (!allowedTypes.includes(file.mimetype)) {
+    if (!MIME_EXTENSIONS[file.mimetype]) {
       return cb(
         new Error('Only JPEG, PNG, and WebP images are allowed')
       );
     }
 
     cb(null, true);
-  }
+  },
 });
 
 
+
 const uploadRequestAttachments = (req, res, next) => {
-  upload.array('attachments', 5)(req, res, async (err) => {
-    if (!err) return next();
+  upload.array('attachments', MAX_FILES)(req, res, async (err) => {
+    if (err) {
+      const uploadedFiles = req.files || [];
 
-    console.error('[Upload Validation]', err.message);
+      await Promise.all(
+        uploadedFiles.map(async (file) => {
+          try {
+            await fs.promises.unlink(file.path);
+          } catch (cleanupError) {
+            if (cleanupError.code !== 'ENOENT') {
+              console.error('[Upload Cleanup]', cleanupError.message);
+            }
+          }
+        })
+      );
 
-    // Remove files that Multer may have saved before an upload failed.
-    for (const file of req.files || []) {
-      if (!file?.path) continue;
+      const message =
+        err.message === 'Only JPEG, PNG, and WebP images are allowed'
+          ? err.message
+          : err.code === 'LIMIT_FILE_SIZE'
+            ? 'Each attachment must be 10 MB or smaller.'
+            : err.code === 'LIMIT_FILE_COUNT'
+              ? 'You can upload a maximum of 5 attachments.'
+              : 'Invalid attachment. Please check your files.';
 
-      try {
-        await fs.promises.unlink(file.path);
-      } catch (cleanupError) {
-        if (cleanupError.code !== 'ENOENT') {
-          console.error('[Upload Cleanup]', cleanupError.message);
-        }
-      }
+      return res.status(400).json({
+        success: false,
+        message,
+      });
     }
 
-    return res.status(400).json({
-      success: false,
-      message: err.message === 'Only JPEG, PNG, and WebP images are allowed'
-        ? err.message
-        : err.code === 'LIMIT_FILE_SIZE'
-          ? 'Each attachment must be 10 MB or smaller.'
-          : err.code === 'LIMIT_FILE_COUNT'
-            ? 'You can upload a maximum of 5 attachments.'
-            : 'Invalid attachment. Please check your files.'
-    });
+    const totalSize = (req.files || []).reduce(
+      (total, file) => total + file.size,
+      0
+    );
+
+    if (totalSize > MAX_TOTAL_SIZE) {
+      await Promise.all(
+        (req.files || []).map(async (file) => {
+          try {
+            await fs.promises.unlink(file.path);
+          } catch (cleanupError) {
+            if (cleanupError.code !== 'ENOENT') {
+              console.error('[Upload Cleanup]', cleanupError.message);
+            }
+          }
+        })
+      );
+
+      return res.status(400).json({
+        success: false,
+        message: 'The combined attachment size must not exceed 25 MB.',
+      });
+    }
+
+    next();
   });
 };
-
-
 // ========================
 // AUTH MIDDLEWARE
 // ========================
+
+
 function authenticateToken(req, res, next) {
   const token = (req.headers.authorization || '').replace('Bearer ', '');
-  if (!token) return res.status(401).json({ success: false, message: 'Token required' });
+
+  if (!token) {
+    return res.status(401).json({
+      success: false,
+      message: 'Token required',
+    });
+  }
+
   jwt.verify(token, JWT_SECRET, (err, user) => {
-    if (err) return res.status(403).json({ success: false, message: 'Invalid or expired token' });
+    if (err) {
+      return res.status(403).json({
+        success: false,
+        message: 'Invalid or expired token',
+      });
+    }
+
     req.user = user;
     next();
   });
 }
 
 function requireAdmin(req, res, next) {
-  if (!['super_admin', 'department_admin'].includes(req.user?.role))
-    return res.status(403).json({ success: false, message: 'Admin access required' });
+  if (!['super_admin', 'department_admin'].includes(req.user?.role)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Admin access required',
+    });
+  }
+
   next();
 }
 
 // ========================
 // GAMIFICATION
 // ========================
+
 async function awardPoints(userId, pts, reason) {
   try {
-    await q('UPDATE users SET points = COALESCE(points,0) + ? WHERE id = ?', [pts, userId]);
-    const [u] = await q('SELECT points FROM users WHERE id = ?', [userId]);
+    await q(
+      'UPDATE users SET points = COALESCE(points,0) + ? WHERE id = ?',
+      [pts, userId]
+    );
+
+    const [u] = await q(
+      'SELECT points FROM users WHERE id = ?',
+      [userId]
+    );
+
     if (!u) return;
+
     const total = u.points || 0;
-    let level = 1, badge = 'Newcomer';
-    if      (total >= 500) { level = 5; badge = 'City Champion'; }
-    else if (total >= 200) { level = 4; badge = 'Community Hero'; }
-    else if (total >= 100) { level = 3; badge = 'Active Citizen'; }
-    else if (total >=  30) { level = 2; badge = 'Engaged Citizen'; }
-    await q('UPDATE users SET level = ?, badge = ? WHERE id = ?', [level, badge, userId]);
-    console.log(`[XP] +${pts} → user ${userId} (${reason}): total ${total} pts, ${badge} Lv${level}`);
+    let level = 1;
+    let badge = 'Newcomer';
+
+    if (total >= 500) {
+      level = 5;
+      badge = 'City Champion';
+    } else if (total >= 200) {
+      level = 4;
+      badge = 'Community Hero';
+    } else if (total >= 100) {
+      level = 3;
+      badge = 'Active Citizen';
+    } else if (total >= 30) {
+      level = 2;
+      badge = 'Engaged Citizen';
+    }
+
+    await q(
+      'UPDATE users SET level = ?, badge = ? WHERE id = ?',
+      [level, badge, userId]
+    );
+
+    console.log(
+      `[XP] +${pts} → user ${userId} (${reason}): total ${total} pts, ${badge} Lv${level}`
+    );
   } catch (err) {
     console.error('[XP] Error:', err.message);
   }
@@ -910,108 +1062,199 @@ app.get('/api/categories', async (req, res) => {
 // ========================
 
 // Submit request
+
 app.post('/api/requests', authenticateToken, uploadRequestAttachments, async (req, res) => {
+  let connection;
+  let transactionStarted = false;
+  let transactionCommitted = false;
+
   try {
-    const { category_id, title, description, location_address, priority } = req.body;
-  if (!title || !description) {
-     throw new Error('Title and description are required');
-}
-    const allowedTypes = ['jpg', 'png', 'webp'];
+    const {
+      category_id,
+      title,
+      description,
+      location_address,
+      priority,
+    } = req.body;
 
+    if (!title || !description) {
+      throw new Error('Title and description are required');
+    }
+
+    // Validate and securely process uploaded images
     for (const file of req.files || []) {
-      const detectedType = await getFileType(file.path);
+      try {
+        await secureProcessImage(file.path, file.mimetype);
 
-      if (
-        !detectedType ||
-        !allowedTypes.includes(detectedType.ext) ||
-        !['image/jpeg', 'image/png', 'image/webp'].includes(detectedType.mime)
-      ) {
+        const processedStats = await fs.promises.stat(file.path);
+        file.size = processedStats.size;
+      } catch (error) {
         throw new Error(`Invalid image file: ${file.originalname}`);
       }
     }
+
+    // Check total processed attachment size
+    const processedTotalSize = (req.files || []).reduce(
+      (total, file) => total + file.size,
+      0
+    );
+
+    if (processedTotalSize > MAX_TOTAL_SIZE) {
+      throw new Error('Combined attachment size exceeds 25 MB');
+    }
+
     const citizenId = req.user.userId;
 
-    const refNum = 'SCRS-' + Date.now().toString().slice(-6) + '-' + String(Math.floor(Math.random() * 100)).padStart(2, '0');
+    const refNum =
+      'SCRS-' +
+      Date.now().toString().slice(-6) +
+      '-' +
+      String(Math.floor(Math.random() * 100)).padStart(2, '0');
 
-    const result = await q(
-      `INSERT INTO requests (reference_number, citizen_id, category_id, title, description, location_address, priority, status, created_at, review_deadline, citizen_confirmed)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'open', NOW(), DATE_ADD(NOW(), INTERVAL 24 HOUR), 0)`,
-      [refNum, citizenId, category_id || null, title.trim(), description.trim(), location_address?.trim() || null, priority || 'medium']
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    transactionStarted = true;
+
+    // Create request
+    const [result] = await connection.execute(
+      `INSERT INTO requests (
+        reference_number,
+        citizen_id,
+        category_id,
+        title,
+        description,
+        location_address,
+        priority,
+        status,
+        created_at,
+        review_deadline,
+        citizen_confirmed
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'open', NOW(), DATE_ADD(NOW(), INTERVAL 24 HOUR), 0)`,
+      [
+        refNum,
+        citizenId,
+        category_id || null,
+        title.trim(),
+        description.trim(),
+        location_address?.trim() || null,
+        priority || 'medium',
+      ]
     );
+
     const reqId = result.insertId;
 
     // Save attachments
     if (req.files?.length) {
       for (const file of req.files) {
         const fileUrl = `${BASE_URL}/uploads/${file.filename}`;
-        await q(
+
+        await connection.execute(
           'INSERT INTO request_attachments (request_id, file_url, file_name, file_size, mime_type) VALUES (?, ?, ?, ?, ?)',
-          [reqId, fileUrl, file.originalname, file.size, file.mimetype]
+          [
+            reqId,
+            fileUrl,
+            file.originalname,
+            file.size,
+            file.mimetype,
+          ]
         );
       }
     }
 
-    // Timeline
-    await q(
+    // Add request timeline entry
+    await connection.execute(
       'INSERT INTO request_timeline (request_id, user_id, action, new_status, is_public, created_at) VALUES (?, ?, ?, ?, 1, NOW())',
       [reqId, citizenId, 'Request submitted', 'open']
     );
 
-    // Gamification: +10 pts for submitting
-    await awardPoints(citizenId, 10, 'Submitted a request');
-
-    const [createdRequest] = await q(
-      `SELECT r.id, r.reference_number, r.title, r.description, r.status, r.priority,
-              r.location_address, r.created_at, r.updated_at, r.resolved_at,
-              r.citizen_confirmed, r.citizen_confirmed_at, r.review_deadline,
-              c.name AS category_name, c.id AS category_id
-       FROM requests r
-       LEFT JOIN categories c ON r.category_id = c.id
-       WHERE r.id = ?`,
+    // Fetch created request before committing
+    const [createdRows] = await connection.execute(
+      `SELECT
+        r.id,
+        r.reference_number,
+        r.title,
+        r.description,
+        r.status,
+        r.priority,
+        r.location_address,
+        r.created_at,
+        r.updated_at,
+        r.resolved_at,
+        r.citizen_confirmed,
+        r.citizen_confirmed_at,
+        r.review_deadline,
+        c.name AS category_name,
+        c.id AS category_id
+      FROM requests r
+      LEFT JOIN categories c ON r.category_id = c.id
+      WHERE r.id = ?`,
       [reqId]
     );
+
+    const createdRequest = createdRows[0] || null;
+
     if (createdRequest) {
-      createdRequest.attachments = await q(
+      const [attachments] = await connection.execute(
         'SELECT id, file_url, file_name, file_size FROM request_attachments WHERE request_id = ?',
         [reqId]
       );
+
+      createdRequest.attachments = attachments;
       createdRequest.responses = [];
     }
 
-    res.status(201).json({
+    // Commit complete request transaction
+    await connection.commit();
+    transactionCommitted = true;
+
+    // Award civic points after successful commit
+    await awardPoints(citizenId, 10, 'Submitted a request');
+
+    // Return successful response
+    return res.status(201).json({
       success: true,
       message: 'Request submitted successfully',
       request_id: reqId,
       reference_number: refNum,
-      request: createdRequest || null,
+      request: createdRequest,
     });
-  } catch (err) {
-    // Delete uploaded files if request processing fails
-    for (const file of req.files || []) {
-      try {
-        await fs.promises.unlink(file.path);
-      } catch (cleanupError) {
-        console.error('[Upload Cleanup]', cleanupError.message);
-      }
+
+  } catch (error) {
+    if (transactionStarted && !transactionCommitted) {
+      await connection.rollback().catch(() => {});
     }
 
-    console.error('[Create Request]', err.message);
+    if (!transactionCommitted) {
+      await Promise.all(
+        (req.files || []).map(file =>
+          fs.promises.unlink(file.path).catch(() => {})
+        )
+      );
+    }
 
-   if (
-  err.message === 'Only JPEG, PNG, and WebP images are allowed' ||
-  err.message.startsWith('Invalid image file:') ||
-  err.message === 'Title and description are required'
-) {
-  return res.status(400).json({
-    success: false,
-    message: err.message
-  });
-}
+    console.error('[Request Submission Error]', error);
 
-return res.status(500).json({
-  success: false,
-  message: 'Unable to submit request. Please try again later.'
-});
+    if (!res.headersSent) {
+      const errorMessage = String(error.message || '');
+
+      const isValidationError =
+        errorMessage === 'Title and description are required' ||
+        errorMessage.startsWith('Invalid image file:') ||
+        errorMessage === 'Combined attachment size exceeds 25 MB';
+
+      res.status(isValidationError ? 400 : 500).json({
+        success: false,
+        message: isValidationError
+          ? errorMessage
+          : 'Unable to submit request. Please try again later.',
+      });
+    }
+
+  } finally {
+    if (connection) {
+      connection.release();
+    }
   }
 });
 
@@ -1506,3 +1749,11 @@ if (require.main === module) {
 module.exports = app;
 module.exports.pool = pool;
 module.exports.initDb = initDb;
+module.exports = {
+  app,
+  secureProcessImage,
+  getFileType,
+  uploadRequestAttachments,
+  pool,
+  initDb,
+};
