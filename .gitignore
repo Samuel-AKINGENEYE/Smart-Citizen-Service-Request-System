@@ -5,3 +5,5 @@ uploads/
 .DS_Store
 backend/uploads/
 frontend/.vercel/
+.env.*
+!.env.example
