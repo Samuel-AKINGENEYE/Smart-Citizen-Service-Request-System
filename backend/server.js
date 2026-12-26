@@ -93,17 +93,103 @@ const limiter = rateLimit({
 app.use(limiter);
 app.use(helmet());
 
-const PORT = process.env.PORT || 3000;
-const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET) {
-  throw new Error('JWT_SECRET is missing from environment variables');
+const PORT = Number(process.env.PORT || 3000);
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+
+const requiredVariables = [
+  'JWT_SECRET',
+  'DB_HOST',
+  'DB_USER',
+  'DB_PASSWORD',
+  'DB_NAME'
+];
+
+if (IS_PRODUCTION) {
+  requiredVariables.push('BASE_URL', 'FRONTEND_URL', 'EMAIL_USER', 'EMAIL_PASS');
 }
-const BASE_URL   = process.env.BASE_URL   || 'https://scrs-api.onrender.com';
+
+const missingVariables = requiredVariables.filter(
+  (key) => !process.env[key]?.trim()
+);
+
+if (missingVariables.length) {
+  throw new Error(
+    `Missing required environment variables: ${missingVariables.join(', ')}`
+  );
+}
+
+const JWT_SECRET = process.env.JWT_SECRET;
+
+if (IS_PRODUCTION) {
+  if (JWT_SECRET.length < 32) {
+    throw new Error('JWT_SECRET must be at least 32 characters in production.');
+  }
+
+  for (const key of ['BASE_URL', 'FRONTEND_URL']) {
+    const urls = key === 'BASE_URL'
+      ? [process.env.BASE_URL]
+      : process.env.FRONTEND_URL.split(',');
+
+    for (const value of urls) {
+      let parsed;
+
+      try {
+        parsed = new URL(value.trim());
+      } catch {
+        throw new Error(`${key} contains an invalid URL.`);
+      }
+
+      if (parsed.protocol !== 'https:') {
+        throw new Error(`${key} must use HTTPS in production.`);
+      }
+
+      if (
+        parsed.username ||
+        parsed.password ||
+        parsed.pathname !== '/' ||
+        parsed.search ||
+        parsed.hash
+      ) {
+        throw new Error(`${key} must contain only an origin, without paths or credentials.`);
+      }
+    }
+  }
+}
+
+const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
+
+const allowedOrigins = new Set(
+  (process.env.FRONTEND_URL ||
+    'https://smart-citizen-service-request-syste.vercel.app')
+    .split(',')
+    .map((origin) => {
+      try {
+        return new URL(origin.trim()).origin;
+      } catch {
+        return '';
+      }
+    })
+    .filter(Boolean)
+);
+
+if (!IS_PRODUCTION) {
+  allowedOrigins.add('http://localhost:3000');
+  allowedOrigins.add('http://127.0.0.1:3000');
+}
 
 // ========================
 // MIDDLEWARE
 // ========================
-app.use(cors({ origin: '*', methods: ['GET','POST','PUT','DELETE','PATCH'], allowedHeaders: ['Content-Type','Authorization'] }));
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.has(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error('Origin not allowed by CORS'));
+  },
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'],
+  allowedHeaders: ['Content-Type', 'Authorization']
+}));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
@@ -142,18 +228,24 @@ async function q(sql, params = []) {
 // ========================
 // EMAIL
 // ========================
-const mailer = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: process.env.EMAIL_USER || '',
-    pass: process.env.EMAIL_PASS || '',
-  },
-});
+const EMAIL_CONFIGURED = Boolean(
+  process.env.EMAIL_USER && process.env.EMAIL_PASS
+);
+
+const mailer = EMAIL_CONFIGURED
+  ? nodemailer.createTransport({
+      service: 'gmail',
+      auth: {
+        user: process.env.EMAIL_USER,
+        pass: process.env.EMAIL_PASS
+      }
+    })
+  : null;
 
 async function sendOtpEmail(toEmail, toName, otp) {
-  if (!process.env.EMAIL_USER) {
-    console.log(`[Email] DEV MODE — OTP for ${toEmail}: ${otp}`);
-    return true;
+  if (!mailer) {
+    console.error('[Email] Email service is not configured.');
+    return false;
   }
   try {
     await mailer.sendMail({
@@ -188,6 +280,11 @@ async function sendOtpEmail(toEmail, toName, otp) {
 }
 
 async function sendPasswordResetEmail(toEmail, toName, otp) {
+  if (!mailer) {
+    console.error('[Email] Email service is not configured.');
+    return false;
+  }
+
   try {
     await mailer.sendMail({
       from: `"Smart Citizen System" <${process.env.EMAIL_USER}>`,
@@ -216,7 +313,7 @@ async function sendPasswordResetEmail(toEmail, toName, otp) {
 }
 
 async function sendResponseNotification(toEmail, toName, refNumber, responseMsg) {
-  if (!process.env.EMAIL_USER) return;
+  if (!mailer) return;
   try {
     await mailer.sendMail({
       from: `"Smart Citizen System" <${process.env.EMAIL_USER}>`,
@@ -705,6 +802,16 @@ app.post('/api/auth/resend-otp', async (req, res) => {
     const sent = await sendOtpEmail(emailClean, u.full_name, otp);
 
     if (!sent) {
+      await q(
+        `UPDATE users
+         SET otp_code = NULL,
+             otp_expires_at = NULL,
+             otp_attempts = 0,
+             otp_last_sent_at = NULL
+         WHERE id = ?`,
+        [u.id]
+      );
+
       return res.status(503).json({
         success: false,
         message: 'Unable to send email. Please try again later.'
